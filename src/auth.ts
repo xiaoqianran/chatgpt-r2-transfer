@@ -1,5 +1,7 @@
 import type { OAuthHelpers } from "@cloudflare/workers-oauth-provider";
 
+const MIN_OWNER_PASSWORD_LENGTH = 12;
+
 interface AuthEnv {
   OAUTH_PROVIDER: OAuthHelpers;
   OWNER_PASSWORD?: string;
@@ -28,7 +30,7 @@ export const authHandler = {
     if (new URL(request.url).pathname !== "/authorize") {
       return new Response("Not found", { status: 404 });
     }
-    if (!env.OWNER_PASSWORD) {
+    if (!env.OWNER_PASSWORD || env.OWNER_PASSWORD.length < MIN_OWNER_PASSWORD_LENGTH) {
       return new Response("Owner passphrase not configured", { status: 503 });
     }
 
@@ -53,7 +55,7 @@ ${details.redirectIsLoopback ? "<p><strong>This sends access to an app on your c
 <p>Scopes: ${escapeHtml(details.scope.join(" "))}</p>
 <form method="POST" action="/authorize">
 <input type="hidden" name="handle" value="${escapeHtml(consent.handle)}">
-<label>Owner passphrase <input type="password" name="password" required autocomplete="off"></label>
+<label>Owner passphrase <input type="password" name="password" required minlength="${MIN_OWNER_PASSWORD_LENGTH}" autocomplete="off"></label>
 <p><button type="submit" name="decision" value="approve">Approve</button>
 <button type="submit" name="decision" value="deny" formnovalidate>Deny</button></p>
 </form></main></body></html>`;

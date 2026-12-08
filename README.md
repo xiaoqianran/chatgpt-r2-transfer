@@ -34,7 +34,7 @@ No PC2 inbound ports, no second MCP server, no new runner required. The only una
 
 The existing private R2 bucket `chatgpt-transfer` is bound as `FILES`. The OAuth KV namespace `chatgpt-transfer-oauth` is bound as `OAUTH_KV` in `wrangler.jsonc`. `MCP_RESOURCE` must exactly equal the deployed public `https://.../mcp` URL.
 
-This setup uses the Cloudflare `OAuthProvider` one-Worker option. Clients authorize via a browser page that displays the requesting client name, redirect host and requested scopes, and requires the owner's configured passphrase (use 24+ random characters for new or rotated credentials). No passphrase is committed in Git.
+This setup uses the Cloudflare `OAuthProvider` one-Worker option. Clients authorize via a browser page that displays the requesting client name, redirect host and requested scopes, and requires the owner's configured passphrase of at least 12 characters (use 24+ random characters for new or rotated credentials). No passphrase is committed in Git.
 
 ## Native R2 downloads for CNB
 
