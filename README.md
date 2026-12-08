@@ -49,6 +49,16 @@ npx wrangler secret put R2_SECRET_ACCESS_KEY
 
 `R2_ACCOUNT_ID` in `wrangler.jsonc` is a non-secret identifier. Do not set the bucket public, disable TLS verification, store the credentials in Git, or give credentials to CNB. If migrating to another account, update the pinned R2 host in both Python consumers too. The two existing Worker secrets remain required. Do not deploy unrelated local edits blindly.
 
+For PC2, keep the derived S3 credentials in the Git-ignored project-root
+`.env` (never commit it). The required keys are `R2_ACCOUNT_ID`,
+`R2_BUCKET=chatgpt-transfer`, `R2_ACCESS_KEY_ID`, and
+`R2_SECRET_ACCESS_KEY`. A bucket-scoped Object Read only Account API Token
+was provisioned on 2026-12-08; a signed S3 list request returned HTTP 200 for
+the intended bucket and HTTP 403 for a different bucket. Transfer only the
+two R2 signing values into encrypted Worker Secret bindings, using Wrangler
+secret bulk via stdin or interactive secret prompts. Do not upload the whole
+.env, print its values, or replace the existing OAuth secrets.
+
 After deploying and refreshing MCP metadata, request `get_download_url(key, transport="r2")`. Pass its URL and SHA-256 to the receiving machine. The receiver downloads directly from the account-specific S3 endpoint, with no Worker on the byte path. A signed URL is a bearer credential; avoid logging it. The existing Worker path remains available with `transport="worker"`. Validate a real private object in CNB before declaring the network issue solved.
 
 ### Verified fallback: PC2 relay to CNB
