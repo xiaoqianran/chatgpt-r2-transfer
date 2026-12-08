@@ -28,12 +28,16 @@ export const authHandler = {
     if (new URL(request.url).pathname !== "/authorize") {
       return new Response("Not found", { status: 404 });
     }
-    if (!env.OWNER_PASSWORD || env.OWNER_PASSWORD.length < 24) {
+    if (!env.OWNER_PASSWORD) {
       return new Response("Owner passphrase not configured", { status: 503 });
     }
 
     const oauth = env.OAUTH_PROVIDER;
     if (request.method === "GET") {
+      const query = new URL(request.url).searchParams;
+      if (!query.get("client_id") || !query.get("response_type")) {
+        return new Response("Invalid authorization request", { status: 400 });
+      }
       const parsed = await oauth.parseAuthRequest(request);
       const details = await oauth.describeConsent(parsed);
       const consent = await oauth.beginConsent(parsed);
@@ -49,7 +53,7 @@ ${details.redirectIsLoopback ? "<p><strong>This sends access to an app on your c
 <p>Scopes: ${escapeHtml(details.scope.join(" "))}</p>
 <form method="POST" action="/authorize">
 <input type="hidden" name="handle" value="${escapeHtml(consent.handle)}">
-<label>Owner passphrase <input type="password" name="password" required minlength="24" autocomplete="off"></label>
+<label>Owner passphrase <input type="password" name="password" required autocomplete="off"></label>
 <p><button type="submit" name="decision" value="approve">Approve</button>
 <button type="submit" name="decision" value="deny" formnovalidate>Deny</button></p>
 </form></main></body></html>`;

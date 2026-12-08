@@ -77,7 +77,7 @@ class ReceiverTests(unittest.TestCase):
             target.write_bytes(b"existing")
             args = ["receive", "--url", source.as_uri(), "--sha256", "0" * 64,
                     "--output", str(target)]
-            with patch.object(sys, "argv", args), patch.object(receiver, "MAX_DOWNLOAD_BYTES", 4):
+            with patch.object(sys, "argv", args), patch.object(receiver, "validate_transfer_url"), patch.object(receiver, "MAX_DOWNLOAD_BYTES", 4):
                 with self.assertRaisesRegex(ValueError, "limit"):
                     receiver.main()
             self.assertEqual(target.read_bytes(), b"existing")
@@ -95,7 +95,7 @@ class ReceiverTests(unittest.TestCase):
             dest = root / "images"
             args = ["receive", "--url", source.as_uri(), "--sha256", digest,
                     "--output", str(target), "--extract-to", str(dest)]
-            with patch.object(sys, "argv", args), patch("sys.stdout", new_callable=io.StringIO):
+            with patch.object(sys, "argv", args), patch.object(receiver, "validate_transfer_url"), patch("sys.stdout", new_callable=io.StringIO):
                 receiver.main()
             self.assertEqual(target.read_bytes(), source.read_bytes())
             self.assertEqual((dest / "01.png").read_bytes(), b"frame-01")
@@ -109,9 +109,20 @@ class ReceiverTests(unittest.TestCase):
             target = root / "download.bin"
             args = ["receive", "--url", source.as_uri(), "--sha256", "0" * 64,
                     "--output", str(target)]
-            with patch.object(sys, "argv", args), self.assertRaises(ValueError):
+            with patch.object(sys, "argv", args), patch.object(receiver, "validate_transfer_url"), self.assertRaises(ValueError):
                 receiver.main()
             self.assertFalse(target.exists())
+
+    def test_cli_rejects_untrusted_source_before_network_or_output(self):
+        with tempfile.TemporaryDirectory() as d:
+            target = Path(d) / "new" / "target.bin"
+            for url in ("file:///tmp/private", "https://example.com/file", "http://127.0.0.1/test"):
+                args = ["receive", "--url", url, "--sha256", "a" * 64, "--output", str(target)]
+                with self.subTest(url=url), patch.object(sys, "argv", args), patch.object(receiver.urllib.request, "build_opener") as opener:
+                    with self.assertRaisesRegex(ValueError, "Expected a signed HTTPS"):
+                        receiver.main()
+                    opener.assert_not_called()
+                    self.assertFalse(target.parent.exists())
 
     def test_zip_path_traversal_is_rejected(self):
         with tempfile.TemporaryDirectory() as d:
