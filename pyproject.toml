@@ -1,0 +1,7 @@
+[project]
+name = "chatgpt-r2-transfer-modal"
+version = "0.1.0"
+requires-python = ">=3.12"
+dependencies = [
+    "modal[api-proxy-support]>=1.6.4,<2",
+]
