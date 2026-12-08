@@ -15,6 +15,7 @@
     }
   },
   "vars": {
+    "R2_ACCOUNT_ID": "f863e42ff2096d089d4d4129197abd17",
     "MCP_RESOURCE": "https://chatgpt-file-transfer-mcp.wangran.workers.dev/mcp"
   },
   "kv_namespaces": [

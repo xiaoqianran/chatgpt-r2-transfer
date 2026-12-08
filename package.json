@@ -1,7 +1,7 @@
 {
   "name": "chatgpt-r2-transfer",
   "private": true,
-  "version": "0.5.0",
+  "version": "0.6.0",
   "type": "module",
   "scripts": {
     "dev": "wrangler dev",
@@ -14,10 +14,12 @@
     "@cloudflare/workers-oauth-provider": "^1.2.4",
     "@modelcontextprotocol/server": "2.4.0",
     "agents": "0.32.0",
+    "aws4fetch": "^1.0.20",
     "zod": "^4.0.0"
   },
   "devDependencies": {
     "@cloudflare/workers-types": "*",
+    "@types/node": "^24.19.4",
     "typescript": "^5.9.0",
     "wrangler": "^4.0.0"
   }

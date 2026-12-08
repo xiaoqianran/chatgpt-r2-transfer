@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { afterEach, beforeEach, mock, test } from "node:test";
 import { z } from "zod";
-import { fileSchema, uploadFile } from "../src/upload.ts";
+import { fileSchema, uploadFile, checksumKey, storedSha256 } from "../src/upload.ts";
 
 const file = {
   download_url: "https://files.oaiusercontent.com/attachment?token=do-not-log",
@@ -106,7 +106,7 @@ test("large declared content cancels the source without writing", async () => {
   mock.method(globalThis, "fetch", async () => new Response(new ReadableStream({
     cancel() { cancelled = true; },
   }), { headers: { "Content-Length": String(26 * 1024 * 1024) } }));
-  await assert.rejects(uploadFile(file, { put: () => assert.fail("must not write") }, requestId), { code: "size_limit" });
+  await assert.rejects(uploadFile(file, { put: () => assert.fail("must not write") }, requestId, { maxBytes: 25 * 1024 ** 2, partBytes: 32 * 1024 ** 2 }), { code: "size_limit" });
   assert.equal(cancelled, true);
 });
 
@@ -116,7 +116,7 @@ test("streaming size cap works without Content-Length and cancels oversized body
     pull(controller) { controller.enqueue(new Uint8Array(1024 * 1024)); },
     cancel() { cancelled = true; },
   })));
-  await assert.rejects(uploadFile(file, { put: () => assert.fail("must not write") }, requestId), { code: "size_limit" });
+  await assert.rejects(uploadFile(file, { put: () => assert.fail("must not write") }, requestId, { maxBytes: 25 * 1024 ** 2, partBytes: 32 * 1024 ** 2 }), { code: "size_limit" });
   assert.equal(cancelled, true);
 });
 
@@ -134,4 +134,128 @@ test("R2 failure is identifiable and raw storage exceptions are not logged", asy
   assert.equal(logs.at(-1).stage, "storage");
   assert.ok(!JSON.stringify(logs).includes("private R2 exception"));
   await assert.rejects(uploadFile(file, { put: async () => null }, requestId), { code: "storage_write_failed" });
+});
+
+function mockBucket({ failPart, failComplete } = {}) {
+  const receipts = new Map(), payloads = new Map();
+  let aborted = 0;
+  const uploaded = [];
+  const bucket = {
+    async put(key, data, opts) {
+      if (key.startsWith("checksums/")) receipts.set(key, data);
+      else payloads.set(key, { bytes: Buffer.from(data), customMetadata: opts.customMetadata });
+      return {};
+    },
+    async createMultipartUpload(key) {
+      return {
+        async uploadPart(partNumber, bytes) {
+          if (partNumber === failPart) throw new Error("part failed");
+          uploaded.push(Buffer.from(bytes));
+          return { partNumber, etag: String(partNumber) };
+        },
+        async complete(parts) {
+          assert.equal(parts.length, uploaded.length);
+          assert.ok(receipts.has(checksumKey(key)), "digest must exist before publication");
+          if (failComplete) throw new Error("complete failed");
+          payloads.set(key, { bytes: Buffer.concat(uploaded) });
+          return {};
+        },
+        async abort() { aborted++; },
+      };
+    },
+    async delete(keys) {
+      for (const key of [keys].flat()) { receipts.delete(key); payloads.delete(key); }
+    },
+    async get(key) {
+      const value = receipts.get(key);
+      return value ? { size: value.length, text: async () => value } : null;
+    },
+  };
+  return { bucket, receipts, payloads, uploaded, get aborted() { return aborted; } };
+}
+function segmented(bytes, sizes) {
+  let offset = 0, index = 0;
+  return new ReadableStream({
+    pull(c) {
+      if (offset === bytes.length) { c.close(); return; }
+      const next = Math.min(bytes.length, offset + sizes[index++ % sizes.length]);
+      c.enqueue(bytes.subarray(offset, next)); offset = next;
+    },
+  });
+}
+test("randomized chunk boundaries preserve exact bytes and SHA-256 across part boundaries", async () => {
+  for (const length of [0, 1, 15, 16, 17, 31, 32, 33, 251, 1024]) {
+    const bytes = Buffer.from(Array.from({ length }, (_, i) => (i * 73 + length) % 256));
+    for (const sizes of [[1], [7, 31, 3], [61, 1, 16]]) {
+      const store = mockBucket();
+      const f = mock.method(globalThis, "fetch", async () => new Response(segmented(bytes, sizes)));
+      const result = await uploadFile(file, store.bucket, requestId, { partBytes: 16, maxBytes: 2048 });
+      assert.equal(result.size, length);
+      assert.deepEqual(store.payloads.get(result.key).bytes, bytes);
+      assert.equal(result.sha256, createHash("sha256").update(bytes).digest("hex"));
+      assert.equal(await storedSha256(store.bucket, { key: result.key, customMetadata: store.payloads.get(result.key).customMetadata }), result.sha256);
+      if (length > 16) assert.ok(store.uploaded.slice(0, -1).every(p => p.length === 16));
+      else assert.equal(store.uploaded.length, 0);
+      f.mock.restore();
+    }
+  }
+});
+test("multipart failure aborts upload and removes private digest", async () => {
+  for (const config of [{ failPart: 2 }, { failComplete: true }]) {
+    const store = mockBucket(config);
+    const f = mock.method(globalThis, "fetch", async () => new Response(new Uint8Array(80)));
+    await assert.rejects(uploadFile(file, store.bucket, requestId, { partBytes: 16 }), { code: "storage_write_failed" });
+    assert.equal(store.aborted, 1);
+    assert.equal(store.receipts.size, 0);
+    assert.equal(store.payloads.size, 0);
+    f.mock.restore();
+  }
+});
+test("truncated declared length cannot publish", async () => {
+  const store = mockBucket();
+  mock.method(globalThis, "fetch", async () => new Response(new Uint8Array(48), { headers: { "Content-Length": "49" } }));
+  await assert.rejects(uploadFile(file, store.bucket, requestId, { partBytes: 16 }), { code: "source_read_failed" });
+  assert.equal(store.aborted, 1);
+  assert.equal(store.payloads.size, 0);
+});
+test("idle source aborts without publication", async () => {
+  const store = mockBucket();
+  mock.method(globalThis, "fetch", async () => new Response(new ReadableStream({ pull() {} })));
+  await assert.rejects(uploadFile(file, store.bucket, requestId, { idleMs: 15, totalMs: 1000 }), { code: "source_timeout" });
+  assert.equal(store.payloads.size, 0);
+});
+test("multipart size limit aborts already uploaded parts", async () => {
+  const store = mockBucket();
+  mock.method(globalThis, "fetch", async () => new Response(segmented(Buffer.alloc(90), [12])));
+  await assert.rejects(uploadFile(file, store.bucket, requestId, { maxBytes: 64, partBytes: 16 }), { code: "size_limit" });
+  assert.equal(store.aborted, 1);
+  assert.equal(store.payloads.size, 0);
+});
+test("large streamed input keeps individual writes bounded", async () => {
+  const length = 128 * 1024 ** 2 + 17, part = 16 * 1024 ** 2;
+  const block = new Uint8Array(1024 ** 2).fill(21);
+  let remaining = length, uploaded = 0, maxPart = 0, partCount = 0;
+  const reference = createHash("sha256");
+  const bucket = {
+    async createMultipartUpload() { return {
+      async uploadPart(partNumber, bytes) {
+        uploaded += bytes.length; maxPart = Math.max(maxPart, bytes.length); partCount++;
+        reference.update(bytes); return { partNumber, etag: String(partNumber) };
+      },
+      async complete(parts) { assert.equal(parts.length, partCount); return {}; },
+      async abort() { assert.fail("unexpected abort"); },
+    }; },
+    async put(key, value) { assert.equal(value, reference.digest("hex")); return {}; },
+    async delete() { assert.fail("unexpected delete"); },
+  };
+  mock.method(globalThis, "fetch", async () => new Response(new ReadableStream({
+    pull(c) {
+      if (!remaining) { c.close(); return; }
+      const size = Math.min(remaining, block.length);
+      c.enqueue(block.subarray(0, size)); remaining -= size;
+    },
+  })));
+  const result = await uploadFile(file, bucket, requestId);
+  assert.equal(result.size, length); assert.equal(uploaded, length); assert.equal(maxPart, part);
+  assert.equal(partCount, 9);
 });
