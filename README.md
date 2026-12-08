@@ -8,24 +8,82 @@ Private file-transfer bridge between ChatGPT, Cloudflare R2 and external clients
 
 ## Files
 
-- `src/index.ts`: MCP tools, R2 storage, 10-minute HMAC-signed downloads.
-- `src/upload.ts`: native file object schema, bounded download and upload diagnostics.
+- `src/index.ts`: MCP tools, R2 storage, native R2 S3 GET presigning and legacy HMAC-signed downloads.
+- `src/upload.ts`: native file object schema, bounded-memory multipart upload, streaming SHA-256 and diagnostics.
+- `src/signing.ts`: native R2 SigV4 GET signing.
 - `src/auth.ts`: Cloudflare OAuth 2.1 authorization + per-client consent and owner-passphrase login.
 - `pc2_receive.py`: downloads, verifies SHA-256, safely extracts ZIPs.
+- `modal/receive.py`: optional CPU-only Modal receiver into its own persistent Volume; see [Modal integration](modal/README.md).
+- `integrations/comfyui/r2_input/`: optional ComfyUI image import adapter; see [ComfyUI integration](integrations/comfyui/README.md).
+
+### Separation from modal-comfyui-caru-ini
+
+The original ComfyUI project keeps its own GPU image, output Volume, preview bucket (`modal-studio-assets`) and `cloudflare-r2` Modal Secret. This repository owns the independent MCP Worker (`chatgpt-transfer` bucket), its OAuth authorization and optional file consumers. Neither the Modal receiver nor the ComfyUI adapter is deployed by the Worker deployment command.
+
+To send a ChatGPT attachment directly to Modal without PC2, upload it through `upload_file`, call `get_download_url`, then use the [CPU Modal receiver](modal/README.md). This does **not** inject files into the original ComfyUI runtime; direct ComfyUI imports are an opt-in adapter with separate authentication.
 
 ## Three MCP tools
 
-1. `upload_file(file)` declares `_meta["openai/fileParams"]`. ChatGPT supplies a file **object** with required `download_url`, `file_id` and optional `file_name`, `mime_type`. Worker fetches bytes and saves privately to R2, returning `key`, `size`, `sha256`, `request_id`.
-2. `get_download_url(key)` returns an expiring (10-minute) *Worker-signed GET URL* plus stored SHA-256. It is **not** an S3 presigned URL; it needs no R2 keys on PC2.
-3. `delete_file(key)` deletes an R2 object.
+1. `upload_file(file)` declares `_meta["openai/fileParams"]`. ChatGPT supplies a file **object** with required `download_url`, `file_id` and optional `file_name`, `mime_type`. The Worker incrementally hashes the source and writes a single object or sequential 16 MiB multipart blocks to private R2, returning `key`, `size`, `sha256`, `request_id`.
+2. `get_download_url(key, transport?, ttl_seconds?)` returns `url`, `sha256`, `expires`, `transport`, and `size`. Default `auto` uses a native R2 S3 GET presigned URL if configured, otherwise the legacy Worker route. Explicit `r2` fails closed if signing is unconfigured; explicit `worker` preserves old clients. The default TTL is 1 hour, configurable from 60 seconds to 7 days.
+3. `delete_file(key)` deletes the R2 object and its private checksum companion (if any).
 
-No PC2 inbound ports, no second MCP server, no new runner required. The only unauthenticated endpoint is a time-limited, HMAC-authenticated GET download route. All MCP tools use OAuth.
+No PC2 inbound ports, no second MCP server, no new runner required. The only unauthenticated Worker endpoint serving files is a time-limited, HMAC-authenticated GET download route. A direct R2 GET is authenticated by its SigV4 query signature. All MCP tools use OAuth.
 
 ## Cloudflare bindings
 
 The existing private R2 bucket `chatgpt-transfer` is bound as `FILES`. The OAuth KV namespace `chatgpt-transfer-oauth` is bound as `OAUTH_KV` in `wrangler.jsonc`. `MCP_RESOURCE` must exactly equal the deployed public `https://.../mcp` URL.
 
-This setup uses the Cloudflare `OAuthProvider` one-Worker option. Clients authorize via a browser page that displays the requesting client name, redirect host and requested scopes, and requires the owner's 24+ character passphrase. No passphrase is committed in Git.
+This setup uses the Cloudflare `OAuthProvider` one-Worker option. Clients authorize via a browser page that displays the requesting client name, redirect host and requested scopes, and requires the owner's configured passphrase (use 24+ random characters for new or rotated credentials). No passphrase is committed in Git.
+
+## Native R2 downloads for CNB
+
+The Worker and the R2 S3 endpoint are different network origins. On 2026-12-08, CNB could not connect to the Worker host on TCP 443, but its account-specific R2 S3 endpoint completed TLS verification and returned HTTP 400 for an unsigned request. This establishes network reachability, not authenticated object delivery.
+
+Use the existing private `chatgpt-transfer` bucket. In Cloudflare R2, create a bucket-scoped **Object Read only** API token, then set its Access Key ID and Secret Access Key as Worker secrets using interactive prompts:
+
+```powershell
+npx wrangler secret put R2_ACCESS_KEY_ID
+npx wrangler secret put R2_SECRET_ACCESS_KEY
+```
+
+`R2_ACCOUNT_ID` in `wrangler.jsonc` is a non-secret identifier. Do not set the bucket public, disable TLS verification, store the credentials in Git, or give credentials to CNB. If migrating to another account, update the pinned R2 host in both Python consumers too. The two existing Worker secrets remain required. Do not deploy unrelated local edits blindly.
+
+After deploying and refreshing MCP metadata, request `get_download_url(key, transport="r2")`. Pass its URL and SHA-256 to the receiving machine. The receiver downloads directly from the account-specific S3 endpoint, with no Worker on the byte path. A signed URL is a bearer credential; avoid logging it. The existing Worker path remains available with `transport="worker"`. Validate a real private object in CNB before declaring the network issue solved.
+
+### Verified fallback: PC2 relay to CNB
+
+On 2026-12-08 the Worker could not be reached directly from CNB (TCP 443 timeout).
+The native R2 S3 endpoint returned HTTP 400 to an unsigned connectivity probe.
+The deployed v0.6.0 Worker remained reachable from PC2 using its existing local
+HTTPS proxy. With a 30,989-byte test object, the Worker download took 0.699 s,
+and the NexusDock-published PC2 artifact reached CNB in 2.059 s; SHA-256 matched
+at both ends. The Python receiver also verified the object (1.011 s including
+process startup). These are individual samples, not throughput benchmarks.
+
+Until native signing credentials are provisioned, use the existing PC2 proxy
+only for the download process, publish the verified file with NexusDock
+file_publish (short expiry), and download that signed artifact on CNB. Verify
+SHA-256 again. Do not publish secrets or persist signed links in Git. This is
+a fallback and does not prove direct R2 delivery.
+
+Production v0.6.0 was deployed on 2026-12-08, version
+`c0f22dd0-afd6-4bfd-84f1-627dd482e70e`, serving 100% of traffic.
+The connected MCP returns the expanded download response, currently
+`transport=worker`. The two R2 signing secrets are not present; explicit R2
+delivery remains unverified until a bucket-scoped read-only credential is
+configured. Existing OAuth password configuration remains compatible; use a
+long random passphrase for rotation, and apply rate limiting on /authorize.
+Anonymous MCP and malformed authorization requests return 401 and 400.
+Local checks passed 22 Node tests, 12 Python tests and Worker dry-run.
+
+## Streaming transfer
+
+- Application upload/download ceiling: 5 GiB; actual ChatGPT file type limits, attachment URL lifetime, MCP client deadlines, Workers plan quotas and source availability still apply. Cloudflare supports larger multipart objects, but this project does not claim tested multi-terabyte transfers.
+- Source network idle timeout: 120 seconds per fetch/read; source deadline: 30 minutes. This is not a guarantee that a client or upstream will keep the request alive for 30 minutes.
+- One reusable buffer of at most 16 MiB (plus the current network chunk and runtime overhead); small files use one PUT and retain SHA-256 metadata. Large files use multipart upload and a private `checksums/<key>` companion. Write the digest before completing the payload, and abort/delete unpublished parts and receipt on failure. A crash may still leave an orphan; configure lifecycle rules for both prefixes and incomplete multipart uploads.
+- Receivers incrementally hash to disk and only publish the downloaded file after digest verification. ZIP expansion limits remain separate to protect against decompression bombs.
+- References: [R2 presigned URLs](https://developers.cloudflare.com/r2/api/s3/presigned-urls/), [R2 limits](https://developers.cloudflare.com/r2/platform/limits/), [ChatGPT upload limits](https://help.openai.com/en/articles/8555545).
 
 ## Deployment
 
@@ -63,6 +121,8 @@ python -m unittest discover -s tests -v
 
 Commit `package-lock.json` alongside dependency changes. The Agents release and its MCP server peer dependency must match; CI uses `npm ci` to install the locked versions. `npm run check` typechecks, tests the upload pipeline, and bundles without publishing.
 
+On 2026-12-08, local validation passed 19 Node tests and 11 Python tests, including independently recomputed SigV4 signatures and multipart failure cases. Wrangler/workerd with a local R2 binding accepted synthetic 0-byte, 1 MiB, and 128 MiB + 17-byte streams; the stored object size and recorded SHA-256 matched independent computations. This was not a production R2 download test.
+
 ## End-to-end test
 
 1. After deployment, open the ChatGPT plugin connection, select **Refresh**, confirm updated metadata, and **start a new conversation**. Select a small non-sensitive attachment first. The MCP wire input is an **object**, for example `{"file":{"download_url":"https://…","file_id":"file_…","file_name":"transfer-smoke.txt"}}`. If the client exposes a local-path string adapter, pass the actual file path as its tool description requires; do not serialize this object into the path field or invent a download URL. A client-visible string alone does not establish stale server metadata.
@@ -90,15 +150,15 @@ Error codes include `invalid_source`, `source_http_error`, `source_redirect_bloc
 
 If the client reports a safety block, preserve the exact error and time. An `upload_started` event proves the handler was reached. An authenticated request without that event can also mean an input-validation failure or a different MCP operation. Missing logs alone do not prove a platform block: first confirm logging, time range, retention, and that the request was expected to reach this Worker. Refreshing metadata does not override platform safety decisions.
 
-For PC2, configure the receiver output under `D:\Users\yuminghui\Downloads\` as specified in the conversation. A Windows path belongs on PC2; it is not an attachment `download_url` for the Worker. The receiver identifies itself with `User-Agent: chatgpt-file-transfer-receiver/0.5`.
+For PC2, configure the receiver output under `D:\Users\yuminghui\Downloads\` as specified in the conversation. A Windows path belongs on PC2; it is not an attachment `download_url` for the Worker. The receiver identifies itself with `User-Agent: chatgpt-file-transfer-receiver/0.5` and rejects redirects.
 
 ## Safety and limitations
 
-- Source URLs must be HTTPS on the allowlist (ChatGPT/OpenAI domains). Redirects are blocked to reduce SSRF risks.
-- 25 MiB file input cap, size-enforced even when Content-Length is missing.
+- Source URLs must use public HTTPS hostnames; private/literal IPs and redirects are blocked, and the Worker enables `global_fetch_strictly_public`. This is not a provider-specific allowlist.
+- 5 GiB application input cap, size-enforced even when Content-Length is missing. Incorrect declared lengths are rejected for unencoded responses.
 - Object keys are randomized and private. No R2 secrets reach PC2.
 - The shared owner login is suitable for **one trusted user only**. Apply Cloudflare WAF/rate-limiting rules to `/authorize` before production; add separate identities/ACLs before multi-user support.
-- Receiver caps downloads at 25 MiB, ZIP members at 4096, and total declared uncompressed size at 250 MiB. It validates all member paths and rejects archive symlinks, Windows device names, and targets resolving outside the destination before extracting. Use a destination that other processes cannot modify concurrently; extraction is not transactional if an I/O or CRC error occurs.
+- Receiver caps downloads at 5 GiB, ZIP members at 4096, and total declared uncompressed size at 250 MiB. It validates all member paths and rejects archive symlinks, Windows device names, and targets resolving outside the destination before extracting. Use a destination that other processes cannot modify concurrently; extraction is not transactional if an I/O or CRC error occurs.
 - OAuth, build, plugin installation, file selection and full network transfer must pass real tests. Successful syntax checks are not proof of a deployed service.
 
 References:
