@@ -24,7 +24,7 @@ To send a ChatGPT attachment directly to Modal without PC2, upload it through `u
 
 ## Three MCP tools
 
-1. `upload_file(file)` declares `_meta["openai/fileParams"]`. ChatGPT supplies a file **object** with required `download_url`, `file_id` and optional `file_name`, `mime_type`. The Worker incrementally hashes the source and writes a single object or 16 MiB multipart blocks with at most two writes in flight to private R2, returning `key`, `size`, `sha256`, `request_id`.
+1. `upload_file(file)` declares `_meta["openai/fileParams"]`. ChatGPT supplies a file **object** with required `download_url`, `file_id` and optional `file_name`, `mime_type`. The Worker incrementally hashes the source and writes a single object or 8 MiB multipart blocks with at most four writes in flight to private R2, returning `key`, `size`, `sha256`, `request_id`.
 2. `get_download_url(key, transport?, ttl_seconds?)` returns `url`, `sha256`, `expires`, `transport`, and `size`. Default `auto` uses a native R2 S3 GET presigned URL if configured, otherwise the legacy Worker route. Explicit `r2` fails closed if signing is unconfigured; explicit `worker` preserves old clients. Objects expire 12 hours after their R2 upload timestamp. The default URL expires at that fixed deadline; an optional TTL of 60 seconds to 12 hours can shorten (never extend) it. Re-signing uses only the remaining lifetime. Expired objects cannot be signed again even if physical deletion is still pending.
 3. `delete_file(key)` deletes the R2 object and its private checksum companion (if any).
 
@@ -105,9 +105,24 @@ The connected client still advertised obsolete 25 MiB and 10-minute descriptions
 
 ## Multipart pipeline benchmark
 
-v0.6.3 uses a two-buffer pipeline by default; a one-buffer mode is retained for controlled tests (not exposed as an MCP parameter). On 2026-12-09, a controlled Node benchmark with 100 MiB, 25 ms simulated source delay per chunk and 100 ms simulated write delay per part produced median wall times of 999 ms (serial, three runs: 1053/996/999 ms) and 591 ms (double buffer, 578/591/591 ms). Actual bytes and SHA-256 matched; peak writes were one and two respectively. These simulated delays illustrate overlap, not production network throughput.
+v0.6.3 used a two-buffer pipeline by default; a one-buffer mode is retained for controlled tests (not exposed as an MCP parameter). On 2026-12-09, a controlled Node benchmark with 100 MiB, 25 ms simulated source delay per chunk and 100 ms simulated write delay per part produced median wall times of 999 ms (serial, three runs: 1053/996/999 ms) and 591 ms (double buffer, 578/591/591 ms). Actual bytes and SHA-256 matched; peak writes were one and two respectively. These simulated delays illustrate overlap, not production network throughput.
 
 The production v0.6.2 baseline used the same real 100 MiB ChatGPT ZIP attachment twice: MCP upload call durations 17.224 and 15.787 seconds, with matching SHA-256. Client call duration includes platform overhead and network variability. The deployed v0.6.3 version 777eae3c-7c53-45c3-839d-373afcecdbba then uploaded the identical 100 MiB fixture in 11.113 and 7.391 seconds (mean 9.252 s vs 16.506 s, 43.95% lower; two samples per version, not a throughput guarantee). Cloudflare upload_stored logs confirmed seven parts and peak_parallel_parts=2 on both requests; handler elapsed_ms was 9807 and 6328. CNB fetched the latter object directly over R2 S3 with proxies disabled, HTTP 200, 104857600 bytes, matching original SHA-256, in 36.615 seconds. All four benchmark payloads and digest companions were deleted after testing. The change targets Worker upload rather than receiver download performance.
+
+### Real production profile selection (v0.6.4)
+
+On 2026-12-09, four temporary deployment profiles each uploaded the identical 100 MiB ChatGPT ZIP twice via MCP. All eight uploads returned the original size and SHA-256. Cloudflare GraphQL metrics were filtered by the exact deployed script version; CPU and memory P99 describe all invocations of that version (including any MCP metadata calls), not isolated upload peaks. Memory is sampled isolate memory, not solely the explicit buffer allocation.
+
+| Part MiB x concurrency | MCP upload seconds (two runs) | Mean s | Explicit buffers MiB | CPU P99 ms | Isolate memory P99 MiB | GraphQL requests/errors |
+|---|---|---:|---:|---:|---:|---:|
+| 16 x 2 | 13.775 / 11.588 | 12.682 | 32 | 900 | 67.44 | 5/0 |
+| 8 x 4 | 8.533 / 9.087 | 8.810 | 32 | 880 | 68.24 | 2/0 |
+| 16 x 3 | 8.430 / 7.282 | 7.856 | 48 | 796 | 79.99 | 4/0 |
+| 8 x 6 | 8.316 / 8.079 | 8.198 | 48 | 1524 | 84.22 | 2/0 |
+
+Production logs confirmed peak concurrent part writes of 2, 4, 3 and 6 and allocation of 32, 32, 48 and 48 MiB respectively. The 8 x 4 default reduces mean upload time by 30.5% relative to the same-round baseline while preserving explicit memory budget. The 16 x 3 profile was faster in this small sample, but uses 50% more part memory. The 8 x 6 profile showed no compelling benefit for its additional memory/CPU cost. The sample is too small to establish an SLA or long-term error rate; simultaneous independent uploads were not tested. The default reduces the single-PUT threshold from 16 MiB to 8 MiB; benefits for small files are not established.
+
+An independent PC2 Node v24.18.0 x64 SHA-256 microbenchmark processed 100 MiB in 1 MiB chunks over seven runs after two warmups: median 52.94 ms wall time (47 ms median process CPU). Cloudflare deployed synchronous timers are frozen between I/O events, so this local microbenchmark is not a production SHA-256 latency measurement. The official CPU figures above include hashing and other request work. SHA-256 remains enabled. Temporary profile configuration and invocation logging are removed from the final deployment.
 
 ## Temporary object lifecycle
 
@@ -117,7 +132,7 @@ The private chatgpt-transfer bucket has a native R2 lifecycle rule deleting all 
 
 - Application upload/download ceiling: 5 GiB; actual ChatGPT file type limits, attachment URL lifetime, MCP client deadlines, Workers plan quotas and source availability still apply. Cloudflare supports larger multipart objects, but this project does not claim tested multi-terabyte transfers.
 - Source network idle timeout: 120 seconds per fetch/read; source deadline: 30 minutes. This is not a guarantee that a client or upstream will keep the request alive for 30 minutes.
-- Up to two reusable 16 MiB buffers (32 MiB of explicit part buffers, plus network chunks, SDK and runtime overhead); small files use one PUT and retain SHA-256 metadata. Large files use multipart upload and a private `checksums/<key>` companion. Part buffers remain owned by their write until it settles; backpressure bounds the queue, SHA-256 follows source order, and completed parts are indexed by part number. Write the digest before completing the payload; on failure stop reading, settle in-flight writes, and abort/delete unpublished parts and receipt. A crash may still leave an orphan; configure lifecycle rules for both prefixes and incomplete multipart uploads.
+- Up to four reusable 8 MiB buffers (32 MiB of explicit part buffers, plus network chunks, SDK and runtime overhead); files up to 8 MiB use one PUT and retain SHA-256 metadata. Large files use multipart upload and a private `checksums/<key>` companion. Part buffers remain owned by their write until it settles; backpressure bounds the queue, SHA-256 follows source order, and completed parts are indexed by part number. Write the digest before completing the payload; on failure stop reading, settle in-flight writes, and abort/delete unpublished parts and receipt. A crash may still leave an orphan; configure lifecycle rules for both prefixes and incomplete multipart uploads.
 - Receivers incrementally hash to disk and only publish the downloaded file after digest verification. ZIP expansion limits remain separate to protect against decompression bombs.
 - References: [R2 presigned URLs](https://developers.cloudflare.com/r2/api/s3/presigned-urls/), [R2 limits](https://developers.cloudflare.com/r2/platform/limits/), [ChatGPT upload limits](https://help.openai.com/en/articles/8555545).
 

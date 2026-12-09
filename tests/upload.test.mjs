@@ -3,7 +3,7 @@ import { createHash } from "node:crypto";
 import { setTimeout as delay } from "node:timers/promises";
 import { afterEach, beforeEach, mock, test } from "node:test";
 import { z } from "zod";
-import { fileSchema, uploadFile, checksumKey, storedSha256 } from "../src/upload.ts";
+import { PART_BYTES, PART_CONCURRENCY, fileSchema, uploadFile, checksumKey, storedSha256 } from "../src/upload.ts";
 
 const file = {
   download_url: "https://files.oaiusercontent.com/attachment?token=do-not-log",
@@ -231,29 +231,43 @@ test("randomized chunk boundaries preserve exact bytes and SHA-256 across part b
     }
   }
 });
-test("two buffers overlap writes, survive out-of-order completion and retain exact bytes", async () => {
+test("default four buffers overlap writes and preserve ordering and bytes", async () => {
+  assert.equal(PART_BYTES, 8 * 1024 ** 2);
+  assert.equal(PART_CONCURRENCY, 4);
   const bytes = Buffer.from(Array.from({ length: 16 * 8 + 7 }, (_, i) => i % 251));
-  const store = mockBucket({ partDelay: n => delay(n % 2 === 1 ? 18 : 1) });
+  const store = mockBucket({ partDelay: n => delay(n % 2 === 1 ? 25 : 1) });
   mock.method(globalThis, "fetch", async () => new Response(segmented(bytes, [9, 33, 7])));
   const result = await uploadFile(file, store.bucket, requestId, { partBytes: 16 });
-  assert.equal(store.peak, 2);
-  assert.equal(store.buffers.size, 2);
-  assert.equal(store.order[0], 2);
+  assert.equal(store.peak, 4);
+  assert.equal(store.buffers.size, 4);
+  assert.notEqual(store.order[0], 1);
   assert.deepEqual(store.payloads.get(result.key).bytes, bytes);
   assert.equal(result.sha256, createHash("sha256").update(bytes).digest("hex"));
-  assert.equal(logs.at(-1).peak_parallel_parts, 2);
+  assert.equal(logs.at(-1).peak_parallel_parts, 4);
+  assert.equal(logs.at(-1).allocated_part_bytes, 64);
   assert.equal(logs.at(-1).multipart_parts, 9);
 });
 
-test("parallel part failure waits for the other write before aborting, never publishes", async () => {
-  const store = mockBucket({ failPart: 2, partDelay: n => delay(n === 1 ? 25 : 1) });
-  mock.method(globalThis, "fetch", async () => new Response(new Uint8Array(80)));
+test("parallel part failure drains four writes before aborting, never publishes", async () => {
+  const store = mockBucket({ failPart: 4, partDelay: n => delay(n === 4 ? 1 : 25) });
+  mock.method(globalThis, "fetch", async () => new Response(new Uint8Array(96)));
   await assert.rejects(uploadFile(file, store.bucket, requestId, { partBytes: 16 }), { code: "storage_write_failed" });
-  assert.equal(store.peak, 2);
+  assert.equal(store.peak, 4);
   assert.equal(store.aborted, 1);
   assert.equal(store.payloads.size, 0);
   assert.equal(store.receipts.size, 0);
   assert.equal(logs.at(-1).stage, "storage");
+});
+
+test("exact default part boundary uses one PUT", async () => {
+  const bytes = new Uint8Array(PART_BYTES).fill(7);
+  const store = mockBucket();
+  mock.method(globalThis, "fetch", async () => new Response(bytes));
+  const result = await uploadFile(file, store.bucket, requestId);
+  assert.equal(store.uploaded.length, 0);
+  assert.equal(logs.at(-1).allocated_part_bytes, PART_BYTES);
+  assert.equal(result.sha256, createHash("sha256").update(bytes).digest("hex"));
+  assert.deepEqual(store.payloads.get(result.key).bytes, Buffer.from(bytes));
 });
 
 test("source failure during pending write drains before abort and preserves source error", async () => {
@@ -313,7 +327,7 @@ test("multipart size limit aborts already uploaded parts", async () => {
   assert.equal(store.payloads.size, 0);
 });
 test("large streamed input keeps individual writes bounded", async () => {
-  const length = 128 * 1024 ** 2 + 17, part = 16 * 1024 ** 2;
+  const length = 128 * 1024 ** 2 + 17, part = PART_BYTES;
   const block = new Uint8Array(1024 ** 2).fill(21);
   let remaining = length, uploaded = 0, maxPart = 0, partCount = 0;
   const reference = createHash("sha256");
@@ -338,5 +352,6 @@ test("large streamed input keeps individual writes bounded", async () => {
   })));
   const result = await uploadFile(file, bucket, requestId);
   assert.equal(result.size, length); assert.equal(uploaded, length); assert.equal(maxPart, part);
-  assert.equal(partCount, 9);
+  assert.equal(partCount, Math.ceil(length / part));
+  assert.equal(logs.at(-1).allocated_part_bytes, PART_BYTES * PART_CONCURRENCY);
 });

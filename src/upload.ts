@@ -2,8 +2,8 @@ import { createHash } from "node:crypto";
 import { z } from "zod";
 
 export const MAX_BYTES = 5 * 1024 ** 3;
-export const PART_BYTES = 16 * 1024 ** 2;
-export const PART_CONCURRENCY = 2;
+export const PART_BYTES = 8 * 1024 ** 2;
+export const PART_CONCURRENCY = 4;
 const TOTAL_TIMEOUT_MS = 30 * 60_000;
 const IDLE_TIMEOUT_MS = 120_000;
 const BLOCKED_SUFFIXES = [".localhost", ".local", ".internal", ".home.arpa", ".test", ".invalid"];
@@ -60,7 +60,7 @@ export async function storedSha256(bucket: Pick<R2Bucket, "get">, object: R2Obje
   return /^[a-f0-9]{64}$/.test(digest) ? digest : null;
 }
 
-interface UploadLimits { maxBytes?: number; partBytes?: number; idleMs?: number; totalMs?: number; partConcurrency?: 1 | 2 }
+interface UploadLimits { maxBytes?: number; partBytes?: number; idleMs?: number; totalMs?: number; partConcurrency?: 1 | 2 | 3 | 4 }
 
 export async function uploadFile(
   file: z.infer<typeof fileSchema>, bucket: UploadBucket, requestId: string, limits: UploadLimits = {},
@@ -78,7 +78,7 @@ export async function uploadFile(
   let multipart: R2MultipartUpload | undefined;
   const pending: { buffer: Uint8Array<ArrayBuffer>; done: Promise<void> }[] = [];
   let partFailure: UploadError | undefined;
-  let activeParts = 0, peakParts = 0;
+  let activeParts = 0, peakParts = 0, allocatedBytes = 0;
   const startedAt = Date.now();
   let receiptWritten = false;
   let published = false;
@@ -134,6 +134,7 @@ export async function uploadFile(
     const hash = createHash("sha256");
     const exactLength = !encoding || encoding === "identity" ? declared : null;
     let buffer = new Uint8Array(exactLength === null ? partBytes : Math.min(partBytes, exactLength));
+    allocatedBytes = buffer.byteLength;
     let used = 0;
     let total = 0;
     const parts: R2UploadedPart[] = [];
@@ -170,6 +171,7 @@ export async function uploadFile(
         buffer = oldest.buffer;
       } else {
         buffer = new Uint8Array(partBytes);
+        allocatedBytes += buffer.byteLength;
       }
       stage = "read_source";
     }
@@ -219,7 +221,8 @@ export async function uploadFile(
       published = true;
     }
     console.info({ event: "upload_stored", request_id: requestId, size: total,
-      multipart_parts: partNumber, peak_parallel_parts: peakParts, elapsed_ms: Date.now() - startedAt });
+      multipart_parts: partNumber, peak_parallel_parts: peakParts, elapsed_ms: Date.now() - startedAt,
+      part_bytes: partBytes, part_concurrency: concurrency, allocated_part_bytes: allocatedBytes });
     return { key, size: total, sha256, request_id: requestId };
   } catch (error) {
     // Stop reading first; settle every in-flight part before aborting storage.
