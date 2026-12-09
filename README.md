@@ -71,7 +71,7 @@ and the NexusDock-published PC2 artifact reached CNB in 2.059 s; SHA-256 matched
 at both ends. The Python receiver also verified the object (1.011 s including
 process startup). These are individual samples, not throughput benchmarks.
 
-Until native signing credentials are provisioned, use the existing PC2 proxy
+If native signing or CNB direct access is unavailable, use the existing PC2 proxy
 only for the download process, publish the verified file with NexusDock
 file_publish (short expiry), and download that signed artifact on CNB. Verify
 SHA-256 again. Do not publish secrets or persist signed links in Git. This is
@@ -79,7 +79,7 @@ a fallback and does not prove direct R2 delivery.
 
 Production v0.6.0 was deployed on 2026-12-08, version
 `c0f22dd0-afd6-4bfd-84f1-627dd482e70e`, serving 100% of traffic.
-On 2026-12-09 both R2 signing secrets were configured, and the connected MCP returned transport=r2. A 34-byte smoke object was downloaded directly from R2 on a remote ARM Linux node with HTTP 200 and matching SHA-256. CNB-specific direct delivery remains unverified while that node is offline. Existing OAuth password configuration remains compatible; use a
+On 2026-12-09 both R2 signing secrets were configured, and the connected MCP returned transport=r2. A 34-byte smoke object was downloaded directly from R2 on a remote ARM Linux node with HTTP 200 and matching SHA-256. CNB direct delivery was also verified on 2026-12-09 against production v0.6.1: the same 34-byte object returned HTTP 200 in 0.800 s with matching SHA-256 and HTTP proxies explicitly disabled. Two MCP signing requests returned the identical upload-plus-12-hour deadline. This is a small-object smoke test, not a throughput benchmark. Existing OAuth password configuration remains compatible; use a
 long random passphrase for rotation, and apply rate limiting on /authorize.
 Anonymous MCP and malformed authorization requests return 401 and 400.
 Local checks passed 22 Node tests, 12 Python tests and Worker dry-run.
