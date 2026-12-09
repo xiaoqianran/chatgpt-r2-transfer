@@ -3,7 +3,7 @@ import { createMcpHandler } from "agents/mcp/server";
 import { OAuthProvider, insufficientScope, type OAuthHelpers, type OAuthResourceContext } from "@cloudflare/workers-oauth-provider";
 import { authHandler } from "./auth";
 import { z } from "zod";
-import { fileSchema, uploadFile, UploadError, storedSha256, checksumKey } from "./upload";
+import { MAX_BYTES, fileSchema, uploadFile, UploadError, storedSha256, checksumKey } from "./upload";
 import { DEFAULT_DOWNLOAD_TTL, MAX_DOWNLOAD_TTL, downloadExpiry, objectExpiresAt, hasR2Signer, signR2Download } from "./signing";
 
 interface Env {
@@ -37,11 +37,11 @@ function toolResult(result: Record<string, unknown>) {
 }
 
 function makeServer(env: Env, origin: string, requestId: string): McpServer {
-  const server = new McpServer({ name: "chatgpt-file-transfer", version: "0.6.1" });
+  const server = new McpServer({ name: "chatgpt-file-transfer", version: "0.6.2" });
 
   server.registerTool("upload_file", {
     title: "Upload ChatGPT file",
-    description: "Upload a ChatGPT attachment to private R2 (streaming, up to 5 GiB subject to client limits).",
+    description: "Stream a ChatGPT-provided attachment to private R2. ChatGPT controls attachment availability and client limits; the independent server safety cap is " + MAX_BYTES / 1024 ** 3 + " GiB.",
     inputSchema: { file: fileSchema },
     outputSchema: { key: z.string(), size: z.number(), sha256: z.string(), request_id: z.string() },
     _meta: { "openai/fileParams": ["file"] },

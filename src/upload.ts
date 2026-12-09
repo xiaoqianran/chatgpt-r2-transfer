@@ -116,9 +116,13 @@ export async function uploadFile(
     const length = response.headers.get("content-length");
     const encoding = response.headers.get("content-encoding");
     const declared = length === null ? null : Number(length);
-    if (length !== null && (!/^\d+$/.test(length) || !Number.isSafeInteger(declared) || declared! > maxBytes)) {
+    if (length !== null && (!/^\d+$/.test(length) || !Number.isSafeInteger(declared))) {
       await response.body.cancel().catch(() => {});
-      throw new UploadError("size_limit", "Attachment exceeds configured size limit or has invalid Content-Length.");
+      throw new UploadError("source_read_failed", "Attachment source returned an invalid Content-Length.");
+    }
+    if (declared !== null && declared > maxBytes) {
+      await response.body.cancel().catch(() => {});
+      throw new UploadError("size_limit", "Attachment exceeds server safety cap of " + maxBytes + " bytes.");
     }
     reader = response.body.getReader();
     const hash = createHash("sha256");
@@ -139,7 +143,7 @@ export async function uploadFile(
       const { done, value } = await networkWait(() => reader!.read());
       if (done) break;
       total += value.byteLength;
-      if (total > maxBytes) throw new UploadError("size_limit", "Attachment exceeds configured size limit.");
+      if (total > maxBytes) throw new UploadError("size_limit", "Attachment exceeds server safety cap of " + maxBytes + " bytes.");
       if (exactLength !== null && total > exactLength) throw new UploadError("source_read_failed", "Attachment exceeds declared Content-Length.");
       hash.update(value);
       let offset = 0;

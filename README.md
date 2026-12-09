@@ -84,6 +84,25 @@ long random passphrase for rotation, and apply rate limiting on /authorize.
 Anonymous MCP and malformed authorization requests return 401 and 400.
 Local checks passed 22 Node tests, 12 Python tests and Worker dry-run.
 
+## ChatGPT attachment limits and live validation
+
+The official [ChatGPT file upload limits](https://help.openai.com/en/articles/8555545-uploading-files-and-audio-to-chatgpt) are distinct from the plugin file-reference mechanism. The [official plugin file contract](https://developers.openai.com/plugins/reference) has no live account quota or mandatory file-size field. Do not hard-code ChatGPT's documented upload limits into the Worker, and do not attempt to bypass client rejection. The existing streaming implementation counts actual bytes and enforces its independent 5 GiB safety cap, including when Content-Length is absent. The advertised service cap is derived from the same constant; malformed source lengths and service size-limit failures are distinct errors.
+
+On 2026-12-09, six synthetic, uncompressed ZIP fixtures generated in the ChatGPT sandbox were uploaded via the actual MCP connection and downloaded directly from private R2 on CNB with HTTP proxies disabled. All returned HTTP 200, exact byte counts and matching original SHA-256. Download timings below are individual observations, not throughput guarantees; they exclude attachment registration and upload time.
+
+| File (MiB) | CNB download (s) | MiB/s |
+|---:|---:|---:|
+| 1 | 2.250 | 0.44 |
+| 10 | 3.807 | 2.63 |
+| 25 | 14.469 | 1.73 |
+| 26 | 7.745 | 3.36 |
+| 50 | 9.819 | 5.09 |
+| 100 | 26.885 | 3.72 |
+
+The 128 MiB fixture and two independently generated 256 MiB fixtures failed with UNREGISTERED_FILE_REFERENCE during client-side file-reference conversion, before the Worker received an attachment. This does not establish an official hard size limit. 512 MB is untested. The six successful synthetic objects and their checksum companions were removed using delete_file after verification.
+
+The connected client still advertised obsolete 25 MiB and 10-minute descriptions even though the deployed server accepted 100 MiB and enforced a 12-hour object deadline. Follow [OpenAI's custom MCP refresh guidance](https://help.openai.com/en/articles/12584461-connecting-custom-mcp-servers-in-chatgpt): an authorized workspace administrator can refresh the tools and, where available and appropriate, enable Use dynamic tools for per-connection discovery. A server deployment cannot itself change a workspace's tool approval settings or refresh a frozen client snapshot. Metadata refresh does not increase account file quotas.
+
 ## Temporary object lifecycle
 
 The private chatgpt-transfer bucket has a native R2 lifecycle rule deleting all objects at age 43,200 seconds (12 hours), including checksum companions, and retains the existing 7-day incomplete multipart abort rule. Configure these rules on the bucket, not on other asset buckets. Cloudflare applies deletion asynchronously; application signing and the legacy Worker download route enforce the fixed 12-hour deadline even before physical cleanup. Already-issued native S3 URLs from older releases cannot be retroactively shortened without revoking their signing credentials; do not rotate credentials merely for this migration.

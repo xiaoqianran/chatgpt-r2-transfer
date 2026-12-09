@@ -101,12 +101,32 @@ test("redirects are identified without fetching their target", async () => {
   assert.equal(fetch.mock.callCount(), 1);
 });
 
+test("invalid declared length is a source error, not a size limit", async () => {
+  let cancelled = false;
+  mock.method(globalThis, "fetch", async () => new Response(new ReadableStream({
+    cancel() { cancelled = true; },
+  }), { headers: { "Content-Length": "invalid" } }));
+  await assert.rejects(uploadFile(file, { put: () => assert.fail("must not write") }, requestId),
+    { code: "source_read_failed", message: "Attachment source returned an invalid Content-Length." });
+  assert.equal(cancelled, true);
+});
+
+test("exact server cap is accepted without a declared client limit", async () => {
+  const bytes = Uint8Array.of(1, 2, 3, 4);
+  mock.method(globalThis, "fetch", async () => new Response(bytes));
+  const result = await uploadFile(file, { put: async (_key, stored) => {
+    assert.deepEqual(stored, bytes);
+    return {};
+  } }, requestId, { maxBytes: 4, partBytes: 16 });
+  assert.equal(result.size, 4);
+});
+
 test("large declared content cancels the source without writing", async () => {
   let cancelled = false;
   mock.method(globalThis, "fetch", async () => new Response(new ReadableStream({
     cancel() { cancelled = true; },
   }), { headers: { "Content-Length": String(26 * 1024 * 1024) } }));
-  await assert.rejects(uploadFile(file, { put: () => assert.fail("must not write") }, requestId, { maxBytes: 25 * 1024 ** 2, partBytes: 32 * 1024 ** 2 }), { code: "size_limit" });
+  await assert.rejects(uploadFile(file, { put: () => assert.fail("must not write") }, requestId, { maxBytes: 25 * 1024 ** 2, partBytes: 32 * 1024 ** 2 }), { code: "size_limit", message: "Attachment exceeds server safety cap of 26214400 bytes." });
   assert.equal(cancelled, true);
 });
 
@@ -116,7 +136,7 @@ test("streaming size cap works without Content-Length and cancels oversized body
     pull(controller) { controller.enqueue(new Uint8Array(1024 * 1024)); },
     cancel() { cancelled = true; },
   })));
-  await assert.rejects(uploadFile(file, { put: () => assert.fail("must not write") }, requestId, { maxBytes: 25 * 1024 ** 2, partBytes: 32 * 1024 ** 2 }), { code: "size_limit" });
+  await assert.rejects(uploadFile(file, { put: () => assert.fail("must not write") }, requestId, { maxBytes: 25 * 1024 ** 2, partBytes: 32 * 1024 ** 2 }), { code: "size_limit", message: "Attachment exceeds server safety cap of 26214400 bytes." });
   assert.equal(cancelled, true);
 });
 
