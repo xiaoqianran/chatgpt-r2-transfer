@@ -25,7 +25,7 @@ To send a ChatGPT attachment directly to Modal without PC2, upload it through `u
 ## Three MCP tools
 
 1. `upload_file(file)` declares `_meta["openai/fileParams"]`. ChatGPT supplies a file **object** with required `download_url`, `file_id` and optional `file_name`, `mime_type`. The Worker incrementally hashes the source and writes a single object or sequential 16 MiB multipart blocks to private R2, returning `key`, `size`, `sha256`, `request_id`.
-2. `get_download_url(key, transport?, ttl_seconds?)` returns `url`, `sha256`, `expires`, `transport`, and `size`. Default `auto` uses a native R2 S3 GET presigned URL if configured, otherwise the legacy Worker route. Explicit `r2` fails closed if signing is unconfigured; explicit `worker` preserves old clients. The default TTL is 1 hour, configurable from 60 seconds to 7 days.
+2. `get_download_url(key, transport?, ttl_seconds?)` returns `url`, `sha256`, `expires`, `transport`, and `size`. Default `auto` uses a native R2 S3 GET presigned URL if configured, otherwise the legacy Worker route. Explicit `r2` fails closed if signing is unconfigured; explicit `worker` preserves old clients. Objects expire 12 hours after their R2 upload timestamp. The default URL expires at that fixed deadline; an optional TTL of 60 seconds to 12 hours can shorten (never extend) it. Re-signing uses only the remaining lifetime. Expired objects cannot be signed again even if physical deletion is still pending.
 3. `delete_file(key)` deletes the R2 object and its private checksum companion (if any).
 
 No PC2 inbound ports, no second MCP server, no new runner required. The only unauthenticated Worker endpoint serving files is a time-limited, HMAC-authenticated GET download route. A direct R2 GET is authenticated by its SigV4 query signature. All MCP tools use OAuth.
@@ -79,13 +79,14 @@ a fallback and does not prove direct R2 delivery.
 
 Production v0.6.0 was deployed on 2026-12-08, version
 `c0f22dd0-afd6-4bfd-84f1-627dd482e70e`, serving 100% of traffic.
-The connected MCP returns the expanded download response, currently
-`transport=worker`. The two R2 signing secrets are not present; explicit R2
-delivery remains unverified until a bucket-scoped read-only credential is
-configured. Existing OAuth password configuration remains compatible; use a
+On 2026-12-09 both R2 signing secrets were configured, and the connected MCP returned transport=r2. A 34-byte smoke object was downloaded directly from R2 on a remote ARM Linux node with HTTP 200 and matching SHA-256. CNB-specific direct delivery remains unverified while that node is offline. Existing OAuth password configuration remains compatible; use a
 long random passphrase for rotation, and apply rate limiting on /authorize.
 Anonymous MCP and malformed authorization requests return 401 and 400.
 Local checks passed 22 Node tests, 12 Python tests and Worker dry-run.
+
+## Temporary object lifecycle
+
+The private chatgpt-transfer bucket has a native R2 lifecycle rule deleting all objects at age 43,200 seconds (12 hours), including checksum companions, and retains the existing 7-day incomplete multipart abort rule. Configure these rules on the bucket, not on other asset buckets. Cloudflare applies deletion asynchronously; application signing and the legacy Worker download route enforce the fixed 12-hour deadline even before physical cleanup. Already-issued native S3 URLs from older releases cannot be retroactively shortened without revoking their signing credentials; do not rotate credentials merely for this migration.
 
 ## Streaming transfer
 

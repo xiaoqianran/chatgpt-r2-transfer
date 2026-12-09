@@ -4,7 +4,7 @@ import { OAuthProvider, insufficientScope, type OAuthHelpers, type OAuthResource
 import { authHandler } from "./auth";
 import { z } from "zod";
 import { fileSchema, uploadFile, UploadError, storedSha256, checksumKey } from "./upload";
-import { DEFAULT_DOWNLOAD_TTL, MAX_DOWNLOAD_TTL, hasR2Signer, signR2Download } from "./signing";
+import { DEFAULT_DOWNLOAD_TTL, MAX_DOWNLOAD_TTL, downloadExpiry, objectExpiresAt, hasR2Signer, signR2Download } from "./signing";
 
 interface Env {
   FILES: R2Bucket;
@@ -37,7 +37,7 @@ function toolResult(result: Record<string, unknown>) {
 }
 
 function makeServer(env: Env, origin: string, requestId: string): McpServer {
-  const server = new McpServer({ name: "chatgpt-file-transfer", version: "0.6.0" });
+  const server = new McpServer({ name: "chatgpt-file-transfer", version: "0.6.1" });
 
   server.registerTool("upload_file", {
     title: "Upload ChatGPT file",
@@ -60,21 +60,26 @@ function makeServer(env: Env, origin: string, requestId: string): McpServer {
 
   server.registerTool("get_download_url", {
     title: "Create temporary download URL",
-    description: "Make a temporary read-only download URL. Auto prefers native R2 S3 signing when configured; choose worker for the legacy route.",
+    description: "Make a read-only download URL valid until the object expires (12 hours after upload), or for a shorter requested TTL. Auto prefers native R2 S3 signing when configured.",
     inputSchema: { key: z.string().regex(KEY_PATTERN), transport: z.enum(["auto", "r2", "worker"]).optional(), ttl_seconds: z.number().int().min(60).max(MAX_DOWNLOAD_TTL).optional() },
     outputSchema: { url: z.string(), sha256: z.string(), expires: z.number(), transport: z.enum(["r2", "worker"]), size: z.number() },
     annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: false },
   }, async ({ key, transport = "auto", ttl_seconds = DEFAULT_DOWNLOAD_TTL }) => {
     const object = await env.FILES.head(key);
     if (!object) return { isError: true, content: [{ type: "text", text: "Object not found" }] };
+    if (objectExpiresAt(object.uploaded) <= Math.floor(Date.now() / 1000)) {
+      return { isError: true, content: [{ type: "text", text: "Object expired; upload again." }] };
+    }
     const sha256 = await storedSha256(env.FILES, object);
     if (!sha256) return { isError: true, content: [{ type: "text", text: "Object checksum missing; upload again." }] };
+    const now = Math.floor(Date.now() / 1000);
+    const expires = downloadExpiry(object.uploaded, now, ttl_seconds);
+    if (expires === null) return { isError: true, content: [{ type: "text", text: "Object expired; upload again." }] };
     const direct = transport === "r2" || (transport === "auto" && hasR2Signer(env));
-    const expires = Math.floor(Date.now() / 1000) + ttl_seconds;
     if (direct) {
       if (!hasR2Signer(env)) return { isError: true, content: [{ type: "text", text: "Native R2 signing is not configured." }] };
       try {
-        const url = await signR2Download(env, key, ttl_seconds);
+        const url = await signR2Download(env, key, expires - now, now);
         return toolResult({ url, sha256, expires, transport: "r2", size: object.size });
       } catch {
         return { isError: true, content: [{ type: "text", text: "Native R2 signing failed." }] };
@@ -115,13 +120,17 @@ async function serveDownload(request: Request, env: Env, path: string): Promise<
   const expires = Number(url.searchParams.get("expires"));
   const sig = url.searchParams.get("sig");
   const now = Math.floor(Date.now() / 1000);
-  if (!Number.isSafeInteger(expires) || expires < now || expires > now + MAX_DOWNLOAD_TTL || !sig || !/^[a-f0-9]{64}$/.test(sig)) {
+  if (!Number.isSafeInteger(expires) || expires <= now || expires > now + MAX_DOWNLOAD_TTL || !sig || !/^[a-f0-9]{64}$/.test(sig)) {
     return new Response("Invalid or expired link", { status: 403 });
   }
   const expected = await hmac(env.DOWNLOAD_SECRET, `${key}\n${expires}`);
   if (sig !== expected) return new Response("Invalid signature", { status: 403 });
   const object = await env.FILES.get(key);
   if (!object) return new Response("Not found", { status: 404 });
+  if (objectExpiresAt(object.uploaded) <= Math.floor(Date.now() / 1000)) {
+    await object.body.cancel();
+    return new Response("Object expired", { status: 410 });
+  }
   const sha256 = await storedSha256(env.FILES, object);
   if (!sha256) { await object.body.cancel(); return new Response("Checksum missing", { status: 409 }); }
   return new Response(object.body, {

@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { createHash, createHmac } from "node:crypto";
 import { test } from "node:test";
-import { hasR2Signer, signR2Download, MAX_DOWNLOAD_TTL } from "../src/signing.ts";
+import { hasR2Signer, signR2Download, MAX_DOWNLOAD_TTL, DEFAULT_DOWNLOAD_TTL, objectExpiresAt, downloadExpiry } from "../src/signing.ts";
 
 const env = { R2_ACCOUNT_ID: "a".repeat(32), R2_ACCESS_KEY_ID: "test-access", R2_SECRET_ACCESS_KEY: "test-secret" };
 const key = "chatgpt/aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa/file.png";
@@ -35,4 +35,27 @@ test("signer refuses absent configuration, arbitrary paths and out of range expi
   await assert.rejects(signR2Download(env, "other/file", 3600));
   await assert.rejects(signR2Download(env, key, MAX_DOWNLOAD_TTL + 1));
   assert.equal(new URL(await signR2Download(env, key, MAX_DOWNLOAD_TTL)).searchParams.get("X-Amz-Expires"), String(MAX_DOWNLOAD_TTL));
+});
+
+test("object lifetime is fixed at twelve hours, even when signing again", () => {
+  const uploaded = new Date("2026-12-09T00:00:00.999Z");
+  const start = Math.floor(uploaded.getTime() / 1000);
+  assert.equal(DEFAULT_DOWNLOAD_TTL, 43200);
+  assert.equal(MAX_DOWNLOAD_TTL, 43200);
+  assert.equal(objectExpiresAt(uploaded), start + 43200);
+  assert.equal(downloadExpiry(uploaded, start), start + 43200);
+  assert.equal(downloadExpiry(uploaded, start + 36000), start + 43200);
+  assert.equal(downloadExpiry(uploaded, start + 36000, 60), start + 36060);
+  assert.equal(downloadExpiry(uploaded, start + 43199), start + 43200);
+  assert.equal(downloadExpiry(uploaded, start + 43200), null);
+  assert.equal(downloadExpiry(uploaded, start + 43201), null);
+});
+test("native signature uses the exact shared signing second and remaining TTL", async () => {
+  const uploaded = new Date("2026-12-09T00:00:00Z");
+  const now = objectExpiresAt(uploaded) - 1;
+  const expires = downloadExpiry(uploaded, now);
+  const url = new URL(await signR2Download(env, key, expires - now, now));
+  assert.equal(url.searchParams.get("X-Amz-Date"), "20261209T115959Z");
+  assert.equal(url.searchParams.get("X-Amz-Expires"), "1");
+  await assert.rejects(signR2Download(env, key, 0, now));
 });
