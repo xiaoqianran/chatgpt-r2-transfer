@@ -24,7 +24,7 @@ To send a ChatGPT attachment directly to Modal without PC2, upload it through `u
 
 ## Three MCP tools
 
-1. `upload_file(file)` declares `_meta["openai/fileParams"]`. ChatGPT supplies a file **object** with required `download_url`, `file_id` and optional `file_name`, `mime_type`. The Worker incrementally hashes the source and writes a single object or sequential 16 MiB multipart blocks to private R2, returning `key`, `size`, `sha256`, `request_id`.
+1. `upload_file(file)` declares `_meta["openai/fileParams"]`. ChatGPT supplies a file **object** with required `download_url`, `file_id` and optional `file_name`, `mime_type`. The Worker incrementally hashes the source and writes a single object or 16 MiB multipart blocks with at most two writes in flight to private R2, returning `key`, `size`, `sha256`, `request_id`.
 2. `get_download_url(key, transport?, ttl_seconds?)` returns `url`, `sha256`, `expires`, `transport`, and `size`. Default `auto` uses a native R2 S3 GET presigned URL if configured, otherwise the legacy Worker route. Explicit `r2` fails closed if signing is unconfigured; explicit `worker` preserves old clients. Objects expire 12 hours after their R2 upload timestamp. The default URL expires at that fixed deadline; an optional TTL of 60 seconds to 12 hours can shorten (never extend) it. Re-signing uses only the remaining lifetime. Expired objects cannot be signed again even if physical deletion is still pending.
 3. `delete_file(key)` deletes the R2 object and its private checksum companion (if any).
 
@@ -103,6 +103,12 @@ The 128 MiB fixture and two independently generated 256 MiB fixtures failed with
 
 The connected client still advertised obsolete 25 MiB and 10-minute descriptions even though the deployed server accepted 100 MiB and enforced a 12-hour object deadline. Follow [OpenAI's custom MCP refresh guidance](https://help.openai.com/en/articles/12584461-connecting-custom-mcp-servers-in-chatgpt): an authorized workspace administrator can refresh the tools and, where available and appropriate, enable Use dynamic tools for per-connection discovery. A server deployment cannot itself change a workspace's tool approval settings or refresh a frozen client snapshot. Metadata refresh does not increase account file quotas.
 
+## Multipart pipeline benchmark
+
+v0.6.3 uses a two-buffer pipeline by default; a one-buffer mode is retained for controlled tests (not exposed as an MCP parameter). On 2026-12-09, a controlled Node benchmark with 100 MiB, 25 ms simulated source delay per chunk and 100 ms simulated write delay per part produced median wall times of 999 ms (serial, three runs: 1053/996/999 ms) and 591 ms (double buffer, 578/591/591 ms). Actual bytes and SHA-256 matched; peak writes were one and two respectively. These simulated delays illustrate overlap, not production network throughput.
+
+The production v0.6.2 baseline used the same real 100 MiB ChatGPT ZIP attachment twice: MCP upload call durations 17.224 and 15.787 seconds, with matching SHA-256. Client call duration includes platform overhead and network variability.
+
 ## Temporary object lifecycle
 
 The private chatgpt-transfer bucket has a native R2 lifecycle rule deleting all objects at age 43,200 seconds (12 hours), including checksum companions, and retains the existing 7-day incomplete multipart abort rule. Configure these rules on the bucket, not on other asset buckets. Cloudflare applies deletion asynchronously; application signing and the legacy Worker download route enforce the fixed 12-hour deadline even before physical cleanup. Already-issued native S3 URLs from older releases cannot be retroactively shortened without revoking their signing credentials; do not rotate credentials merely for this migration.
@@ -111,7 +117,7 @@ The private chatgpt-transfer bucket has a native R2 lifecycle rule deleting all 
 
 - Application upload/download ceiling: 5 GiB; actual ChatGPT file type limits, attachment URL lifetime, MCP client deadlines, Workers plan quotas and source availability still apply. Cloudflare supports larger multipart objects, but this project does not claim tested multi-terabyte transfers.
 - Source network idle timeout: 120 seconds per fetch/read; source deadline: 30 minutes. This is not a guarantee that a client or upstream will keep the request alive for 30 minutes.
-- One reusable buffer of at most 16 MiB (plus the current network chunk and runtime overhead); small files use one PUT and retain SHA-256 metadata. Large files use multipart upload and a private `checksums/<key>` companion. Write the digest before completing the payload, and abort/delete unpublished parts and receipt on failure. A crash may still leave an orphan; configure lifecycle rules for both prefixes and incomplete multipart uploads.
+- Up to two reusable 16 MiB buffers (32 MiB of explicit part buffers, plus network chunks, SDK and runtime overhead); small files use one PUT and retain SHA-256 metadata. Large files use multipart upload and a private `checksums/<key>` companion. Part buffers remain owned by their write until it settles; backpressure bounds the queue, SHA-256 follows source order, and completed parts are indexed by part number. Write the digest before completing the payload; on failure stop reading, settle in-flight writes, and abort/delete unpublished parts and receipt. A crash may still leave an orphan; configure lifecycle rules for both prefixes and incomplete multipart uploads.
 - Receivers incrementally hash to disk and only publish the downloaded file after digest verification. ZIP expansion limits remain separate to protect against decompression bombs.
 - References: [R2 presigned URLs](https://developers.cloudflare.com/r2/api/s3/presigned-urls/), [R2 limits](https://developers.cloudflare.com/r2/platform/limits/), [ChatGPT upload limits](https://help.openai.com/en/articles/8555545).
 
@@ -173,7 +179,7 @@ An authenticated MCP request emits `mcp_authenticated` and returns an `X-Request
 
 - `upload_started`: the upload handler was entered after input validation.
 - `upload_downloaded`: source bytes were received, with their size.
-- `upload_stored`: R2 confirmed the write.
+- `upload_stored`: R2 confirmed the write; includes multipart_parts, peak_parallel_parts and elapsed_ms.
 - `upload_failed`: the failing stage, safe error code, and source HTTP status when available.
 
 Error codes include `invalid_source`, `source_http_error`, `source_redirect_blocked`, `source_timeout`, `source_fetch_failed`, `source_read_failed`, `size_limit`, and `storage_write_failed`. Redirect responses are inspected in manual mode and rejected without following their target. URLs, file IDs, file names, credentials and raw exceptions are excluded from these logs. Invocation logs are disabled and query strings are redacted in the observability configuration.

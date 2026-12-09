@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
+import { setTimeout as delay } from "node:timers/promises";
 import { afterEach, beforeEach, mock, test } from "node:test";
 import { z } from "zod";
 import { fileSchema, uploadFile, checksumKey, storedSha256 } from "../src/upload.ts";
@@ -156,10 +157,10 @@ test("R2 failure is identifiable and raw storage exceptions are not logged", asy
   await assert.rejects(uploadFile(file, { put: async () => null }, requestId), { code: "storage_write_failed" });
 });
 
-function mockBucket({ failPart, failComplete } = {}) {
+function mockBucket({ failPart, failComplete, partDelay } = {}) {
   const receipts = new Map(), payloads = new Map();
-  let aborted = 0;
-  const uploaded = [];
+  let aborted = 0, active = 0, peak = 0;
+  const uploaded = [], order = [], buffers = new Set();
   const bucket = {
     async put(key, data, opts) {
       if (key.startsWith("checksums/")) receipts.set(key, data);
@@ -169,18 +170,28 @@ function mockBucket({ failPart, failComplete } = {}) {
     async createMultipartUpload(key) {
       return {
         async uploadPart(partNumber, bytes) {
-          if (partNumber === failPart) throw new Error("part failed");
-          uploaded.push(Buffer.from(bytes));
-          return { partNumber, etag: String(partNumber) };
+          peak = Math.max(peak, ++active);
+          buffers.add(bytes.buffer);
+          const original = Buffer.from(bytes);
+          try {
+            if (partDelay) await partDelay(partNumber);
+            if (partNumber === failPart) throw new Error("part failed");
+            assert.deepEqual(Buffer.from(bytes), original, "in-flight buffer must not be overwritten");
+            uploaded[partNumber - 1] = Buffer.from(bytes);
+            order.push(partNumber);
+            return { partNumber, etag: String(partNumber) };
+          } finally { active--; }
         },
         async complete(parts) {
+          assert.equal(active, 0);
           assert.equal(parts.length, uploaded.length);
+          assert.deepEqual(parts.map(part => part.partNumber), uploaded.map((_, i) => i + 1));
           assert.ok(receipts.has(checksumKey(key)), "digest must exist before publication");
           if (failComplete) throw new Error("complete failed");
           payloads.set(key, { bytes: Buffer.concat(uploaded) });
           return {};
         },
-        async abort() { aborted++; },
+        async abort() { assert.equal(active, 0, "must settle writes before abort"); aborted++; },
       };
     },
     async delete(keys) {
@@ -191,7 +202,7 @@ function mockBucket({ failPart, failComplete } = {}) {
       return value ? { size: value.length, text: async () => value } : null;
     },
   };
-  return { bucket, receipts, payloads, uploaded, get aborted() { return aborted; } };
+  return { bucket, receipts, payloads, uploaded, order, buffers, get peak() { return peak; }, get aborted() { return aborted; } };
 }
 function segmented(bytes, sizes) {
   let offset = 0, index = 0;
@@ -220,6 +231,56 @@ test("randomized chunk boundaries preserve exact bytes and SHA-256 across part b
     }
   }
 });
+test("two buffers overlap writes, survive out-of-order completion and retain exact bytes", async () => {
+  const bytes = Buffer.from(Array.from({ length: 16 * 8 + 7 }, (_, i) => i % 251));
+  const store = mockBucket({ partDelay: n => delay(n % 2 === 1 ? 18 : 1) });
+  mock.method(globalThis, "fetch", async () => new Response(segmented(bytes, [9, 33, 7])));
+  const result = await uploadFile(file, store.bucket, requestId, { partBytes: 16 });
+  assert.equal(store.peak, 2);
+  assert.equal(store.buffers.size, 2);
+  assert.equal(store.order[0], 2);
+  assert.deepEqual(store.payloads.get(result.key).bytes, bytes);
+  assert.equal(result.sha256, createHash("sha256").update(bytes).digest("hex"));
+  assert.equal(logs.at(-1).peak_parallel_parts, 2);
+  assert.equal(logs.at(-1).multipart_parts, 9);
+});
+
+test("parallel part failure waits for the other write before aborting, never publishes", async () => {
+  const store = mockBucket({ failPart: 2, partDelay: n => delay(n === 1 ? 25 : 1) });
+  mock.method(globalThis, "fetch", async () => new Response(new Uint8Array(80)));
+  await assert.rejects(uploadFile(file, store.bucket, requestId, { partBytes: 16 }), { code: "storage_write_failed" });
+  assert.equal(store.peak, 2);
+  assert.equal(store.aborted, 1);
+  assert.equal(store.payloads.size, 0);
+  assert.equal(store.receipts.size, 0);
+  assert.equal(logs.at(-1).stage, "storage");
+});
+
+test("source failure during pending write drains before abort and preserves source error", async () => {
+  const store = mockBucket({ partDelay: () => delay(25) });
+  let sent = false;
+  mock.method(globalThis, "fetch", async () => new Response(new ReadableStream({
+    pull(c) {
+      if (!sent) { sent = true; c.enqueue(new Uint8Array(17)); }
+      else c.error(new Error("interrupted"));
+    },
+  }, { highWaterMark: 0 })));
+  await assert.rejects(uploadFile(file, store.bucket, requestId, { partBytes: 16 }), { code: "source_read_failed" });
+  assert.equal(store.aborted, 1);
+  assert.equal(store.payloads.size, 0);
+  assert.equal(store.receipts.size, 0);
+});
+
+test("serial fallback uses one reusable buffer", async () => {
+  const bytes = new Uint8Array(80).fill(9);
+  const store = mockBucket({ partDelay: () => delay(1) });
+  mock.method(globalThis, "fetch", async () => new Response(bytes));
+  const result = await uploadFile(file, store.bucket, requestId, { partBytes: 16, partConcurrency: 1 });
+  assert.equal(store.peak, 1);
+  assert.equal(store.buffers.size, 1);
+  assert.deepEqual(store.payloads.get(result.key).bytes, Buffer.from(bytes));
+});
+
 test("multipart failure aborts upload and removes private digest", async () => {
   for (const config of [{ failPart: 2 }, { failComplete: true }]) {
     const store = mockBucket(config);

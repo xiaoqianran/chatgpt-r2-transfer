@@ -3,6 +3,7 @@ import { z } from "zod";
 
 export const MAX_BYTES = 5 * 1024 ** 3;
 export const PART_BYTES = 16 * 1024 ** 2;
+export const PART_CONCURRENCY = 2;
 const TOTAL_TIMEOUT_MS = 30 * 60_000;
 const IDLE_TIMEOUT_MS = 120_000;
 const BLOCKED_SUFFIXES = [".localhost", ".local", ".internal", ".home.arpa", ".test", ".invalid"];
@@ -59,13 +60,14 @@ export async function storedSha256(bucket: Pick<R2Bucket, "get">, object: R2Obje
   return /^[a-f0-9]{64}$/.test(digest) ? digest : null;
 }
 
-interface UploadLimits { maxBytes?: number; partBytes?: number; idleMs?: number; totalMs?: number }
+interface UploadLimits { maxBytes?: number; partBytes?: number; idleMs?: number; totalMs?: number; partConcurrency?: 1 | 2 }
 
 export async function uploadFile(
   file: z.infer<typeof fileSchema>, bucket: UploadBucket, requestId: string, limits: UploadLimits = {},
 ) {
   const maxBytes = limits.maxBytes ?? MAX_BYTES;
   const partBytes = limits.partBytes ?? PART_BYTES;
+  const concurrency = limits.partConcurrency ?? PART_CONCURRENCY;
   const idleMs = limits.idleMs ?? IDLE_TIMEOUT_MS;
   const totalMs = limits.totalMs ?? TOTAL_TIMEOUT_MS;
   const controller = new AbortController();
@@ -74,6 +76,10 @@ export async function uploadFile(
   let stage = "validate_source";
   let reader: ReadableStreamDefaultReader<Uint8Array> | undefined;
   let multipart: R2MultipartUpload | undefined;
+  const pending: { buffer: Uint8Array<ArrayBuffer>; done: Promise<void> }[] = [];
+  let partFailure: UploadError | undefined;
+  let activeParts = 0, peakParts = 0;
+  const startedAt = Date.now();
   let receiptWritten = false;
   let published = false;
   const key = `chatgpt/${crypto.randomUUID()}/${cleanName(file.file_name)}`;
@@ -127,16 +133,44 @@ export async function uploadFile(
     reader = response.body.getReader();
     const hash = createHash("sha256");
     const exactLength = !encoding || encoding === "identity" ? declared : null;
-    const buffer = new Uint8Array(exactLength === null ? partBytes : Math.min(partBytes, exactLength));
+    let buffer = new Uint8Array(exactLength === null ? partBytes : Math.min(partBytes, exactLength));
     let used = 0;
     let total = 0;
     const parts: R2UploadedPart[] = [];
+    let partNumber = 0;
     async function flush() {
       stage = "storage";
-      if (controller.signal.aborted) throw timeoutError();
+      if (controller.signal.aborted) throw partFailure ?? timeoutError();
       multipart ??= await bucket.createMultipartUpload(key, { httpMetadata: metadata });
-      parts.push(await multipart.uploadPart(parts.length + 1, buffer.subarray(0, used)));
+      if (controller.signal.aborted) throw partFailure ?? timeoutError();
+      const number = ++partNumber;
+      const owned = buffer;
+      const value = owned.subarray(0, used);
+      // Keep the buffer exclusively owned by this write until it settles.
+      // Record by part number: completion order may differ from source order.
+      const done = (async () => {
+        peakParts = Math.max(peakParts, ++activeParts);
+        try {
+          parts[number - 1] = await multipart!.uploadPart(number, value);
+        } catch {
+          partFailure ??= new UploadError("storage_write_failed", "R2 could not upload a multipart block.");
+          controller.abort(partFailure);
+        } finally {
+          activeParts--;
+        }
+      })();
+      pending.push({ buffer: owned, done });
       used = 0;
+      if (pending.length === concurrency) {
+        // Backpressure: recycle the oldest buffer only after its write finishes.
+        const oldest = pending[0];
+        await oldest.done;
+        pending.shift();
+        if (controller.signal.aborted) throw partFailure ?? timeoutError();
+        buffer = oldest.buffer;
+      } else {
+        buffer = new Uint8Array(partBytes);
+      }
       stage = "read_source";
     }
     for (;;) {
@@ -167,6 +201,8 @@ export async function uploadFile(
     if (multipart) {
       if (used) await flush();
       stage = "storage";
+      await Promise.all(pending.map(part => part.done));
+      if (controller.signal.aborted) throw partFailure ?? timeoutError();
       // Set flag before PUT to cover ambiguous write failures.
       receiptWritten = true;
       const receipt = await bucket.put(checksumKey(key), sha256);
@@ -182,22 +218,27 @@ export async function uploadFile(
       if (!object) throw new UploadError("storage_write_failed", "R2 did not confirm the write.");
       published = true;
     }
-    console.info({ event: "upload_stored", request_id: requestId, size: total });
+    console.info({ event: "upload_stored", request_id: requestId, size: total,
+      multipart_parts: partNumber, peak_parallel_parts: peakParts, elapsed_ms: Date.now() - startedAt });
     return { key, size: total, sha256, request_id: requestId };
   } catch (error) {
+    // Stop reading first; settle every in-flight part before aborting storage.
+    const failure = partFailure ?? (error instanceof UploadError ? error :
+      controller.signal.aborted ? timeoutError() :
+      ["download", "read_source"].includes(stage) ? new UploadError(
+        error instanceof Error && ["TimeoutError", "AbortError"].includes(error.name) ? "source_timeout" :
+          stage === "read_source" ? "source_read_failed" : "source_fetch_failed",
+        "Could not download the attachment (network, timeout or interrupted stream).",
+      ) : new UploadError(stage === "storage" ? "storage_write_failed" : "upload_failed", "The Worker could not complete the upload."));
+    if (partFailure) stage = "storage";
+    controller.abort(failure);
+    await Promise.all(pending.map(part => part.done));
     if (multipart && !published) {
       await multipart.abort().catch(() => {});
       // If complete() succeeded remotely but the response was lost, remove
       // the unpublished payload as well as its receipt.
       await bucket.delete(receiptWritten ? [key, checksumKey(key)] : key).catch(() => {});
     }
-    const failure = error instanceof UploadError ? error :
-      controller.signal.aborted ? timeoutError() :
-      ["download", "read_source"].includes(stage) ? new UploadError(
-        error instanceof Error && ["TimeoutError", "AbortError"].includes(error.name) ? "source_timeout" :
-          stage === "read_source" ? "source_read_failed" : "source_fetch_failed",
-        "Could not download the attachment (network, timeout or interrupted stream).",
-      ) : new UploadError(stage === "storage" ? "storage_write_failed" : "upload_failed", "The Worker could not complete the upload.");
     console.error({ event: "upload_failed", request_id: requestId, stage,
       code: failure.code, source_status: failure.sourceStatus });
     throw failure;

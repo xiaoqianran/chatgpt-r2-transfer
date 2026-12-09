@@ -37,7 +37,7 @@ function toolResult(result: Record<string, unknown>) {
 }
 
 function makeServer(env: Env, origin: string, requestId: string): McpServer {
-  const server = new McpServer({ name: "chatgpt-file-transfer", version: "0.6.2" });
+  const server = new McpServer({ name: "chatgpt-file-transfer", version: "0.6.3" });
 
   server.registerTool("upload_file", {
     title: "Upload ChatGPT file",
