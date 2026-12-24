@@ -163,12 +163,15 @@ export async function uploadFile(
       pending.push({ buffer: owned, done });
       used = 0;
       if (pending.length === concurrency) {
-        // Backpressure: recycle the oldest buffer only after its write finishes.
-        const oldest = pending[0];
-        await oldest.done;
-        pending.shift();
+        // Any completed part releases its buffer; a slow earlier part must not
+        // stall the other slots. The parts array still preserves source order.
+        const completed = await Promise.race(pending.map(async part => {
+          await part.done;
+          return part;
+        }));
+        pending.splice(pending.indexOf(completed), 1);
         if (controller.signal.aborted) throw partFailure ?? timeoutError();
-        buffer = oldest.buffer;
+        buffer = completed.buffer;
       } else {
         buffer = new Uint8Array(partBytes);
         allocatedBytes += buffer.byteLength;

@@ -248,6 +248,27 @@ test("default four buffers overlap writes and preserve ordering and bytes", asyn
   assert.equal(logs.at(-1).multipart_parts, 9);
 });
 
+test("a slow oldest part does not block reuse of a completed buffer", async () => {
+  let release, fifthStartedWhileFirstPending = false, firstReleased = false;
+  const first = new Promise(resolve => { release = resolve; });
+  const fallback = setTimeout(() => { firstReleased = true; release(); }, 500);
+  const bytes = Buffer.from(Array.from({ length: 16 * 8 + 7 }, (_, i) => i % 251));
+  const store = mockBucket({ partDelay: number => {
+    if (number === 5) { fifthStartedWhileFirstPending = !firstReleased; release(); }
+    if (number === 1) return first;
+    return delay(10);
+  } });
+  mock.method(globalThis, "fetch", async () => new Response(bytes));
+  try {
+    const result = await uploadFile(file, store.bucket, requestId, { partBytes: 16 });
+    assert.equal(fifthStartedWhileFirstPending, true, "fifth part must start without waiting for first");
+    assert.equal(store.peak, 4);
+    assert.equal(store.buffers.size, 4);
+    assert.deepEqual(store.payloads.get(result.key).bytes, bytes);
+    assert.equal(result.sha256, createHash("sha256").update(bytes).digest("hex"));
+  } finally { clearTimeout(fallback); }
+});
+
 test("parallel part failure drains four writes before aborting, never publishes", async () => {
   const store = mockBucket({ failPart: 4, partDelay: n => delay(n === 4 ? 1 : 25) });
   mock.method(globalThis, "fetch", async () => new Response(new Uint8Array(96)));
