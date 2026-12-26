@@ -41,3 +41,32 @@ test("longer owner configuration is accepted and consent form enforces minimum 1
   assert.equal(response.status, 200);
   assert.match(await response.text(), /minlength="12"/);
 });
+
+test("repeated approvals keep the same owner and preserve independent grants", async () => {
+  const grants = [];
+  const env = {
+    OWNER_PASSWORD: "a".repeat(24),
+    OAUTH_PROVIDER: {
+      approveConsent: async () => ({
+        request: { clientId: "same-client", scope: ["mcp:files"] },
+        headers: new Headers(),
+      }),
+      completeAuthorization: async (options) => {
+        assert.equal(options.userId, "owner");
+        assert.deepEqual(options.props, { userId: "owner" });
+        assert.equal(options.revokeExistingGrants, false);
+        grants.push(options);
+        return { redirectTo: `https://client.example/callback?code=grant-${grants.length}` };
+      },
+    },
+  };
+  for (let i = 1; i <= 2; i++) {
+    const response = await authHandler.fetch(new Request("https://example.com/authorize", {
+      method: "POST",
+      body: new URLSearchParams({ decision: "approve", handle: `consent-${i}`, password: env.OWNER_PASSWORD }),
+    }), env);
+    assert.equal(response.status, 302);
+    assert.equal(response.headers.get("Location"), `https://client.example/callback?code=grant-${i}`);
+  }
+  assert.equal(grants.length, 2);
+});

@@ -78,6 +78,7 @@ ${details.redirectIsLoopback ? "<p><strong>This sends access to an app on your c
       metadata: {},
       scope: approved.request.scope,
       props: { userId: "owner" },
+      revokeExistingGrants: false,
     });
     approved.headers.set("Location", redirectTo);
     return new Response(null, { status: 302, headers: approved.headers });

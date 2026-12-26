@@ -208,7 +208,7 @@ For PC2, configure the receiver output under `D:\Users\yuminghui\Downloads\` as 
 - Source URLs must use public HTTPS hostnames; private/literal IPs and redirects are blocked, and the Worker enables `global_fetch_strictly_public`. This is not a provider-specific allowlist.
 - 5 GiB application input cap, size-enforced even when Content-Length is missing. Incorrect declared lengths are rejected for unencoded responses.
 - Object keys are randomized and private. No R2 secrets reach PC2.
-- The shared owner login is suitable for **one trusted user only**. Apply Cloudflare WAF/rate-limiting rules to `/authorize` before production; add separate identities/ACLs before multi-user support.
+- The shared owner login supports multiple concurrent clients with independent OAuth grants and the same file permissions. Share the passphrase only with trusted operators; it does not provide separate user identities or file isolation. Apply Cloudflare WAF/rate-limiting rules to `/authorize` before production; add separate identities/ACLs before multi-user support.
 - Receiver caps downloads at 5 GiB, ZIP members at 4096, and total declared uncompressed size at 250 MiB. It validates all member paths and rejects archive symlinks, Windows device names, and targets resolving outside the destination before extracting. Use a destination that other processes cannot modify concurrently; extraction is not transactional if an I/O or CRC error occurs.
 - OAuth, build, plugin installation, file selection and full network transfer must pass real tests. Successful syntax checks are not proof of a deployed service.
 
